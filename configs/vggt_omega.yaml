@@ -1,0 +1,11 @@
+# Weight paths are relative to the repository root.
+model: vggt_omega
+checkpoint: checkpoints/slam3r_v2_omega.pth
+salad_checkpoint: checkpoints/dino_salad.ckpt
+# Candidate training sizes: [long side, short side].
+resolutions:
+  - [416, 416]
+  - [480, 368]
+  - [512, 336]
+  - [512, 320]
+  - [512, 288]

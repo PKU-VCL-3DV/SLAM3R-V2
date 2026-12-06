@@ -1,0 +1,2 @@
+# 保留 vendored 上游源码的原始字节；本项目代码仍检查空白。
+third_party/** -whitespace

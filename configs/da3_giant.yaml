@@ -1,0 +1,12 @@
+# Weight paths are relative to the repository root.
+model: da3_giant
+checkpoint: checkpoints/slam3r_v2_da3.pth
+salad_checkpoint: checkpoints/dino_salad.ckpt
+# Candidate training sizes: [long side, short side].
+resolutions:
+  - [504, 504]
+  - [504, 392]
+  - [504, 336]
+  - [504, 322]
+  - [504, 280]
+  - [504, 252]

@@ -1,0 +1,39 @@
+# Retrieval pool capacity; -1 keeps every keyframe. Evicted frames remain in the map.
+buffer_size: 300
+
+# Keyframe admission: translation is relative to the previous keyframe scale.
+# Admit when either translation or rotation reaches its threshold.
+keyframe_add_relative_translation_threshold: 0.2
+keyframe_add_rotation_threshold_deg: 20.0
+
+# Anchor selection and registration.
+num_anchors: 5
+anchor_conf_threshold: 1.5
+salad_reuse_ratio: 0.95
+group_query_overlap_min: 0.10
+reference_query_overlap_min: 0.10
+max_register_batch: 5
+
+# Run initial G2C after this many keyframes have been admitted (minimum 2).
+bootstrap_keyframe_count: 5
+
+# Loop G2C: verify historical candidates, then enforce correction cooldown.
+loop_min_keyframe_gap: 10             # Exclude this many recent keyframes.
+loop_candidates: 3                  # Number of retrieved candidates to verify.
+loop_overlap_min: 0.30              # Minimum geometric overlap.
+loop_pose_rotation_max_deg: 45.0    # Maximum rotation residual.
+loop_pose_translation_max_scales: 1.0  # Maximum scale-normalized translation residual.
+loop_cooldown_keyframe: 5             # Require more than this many new keyframes.
+
+# Non-keyframe refinement after correction.
+nonkeyframe_batch_size: 16
+
+# Minimum confidence for the exported point cloud.
+confidence_min: 2.0
+
+# DA3 only: split FFN work into at most 16 views; false processes all views together.
+da3_ffn_chunk: true
+# Merge query LoRA projections at startup; false keeps separate updates.
+da3_query_fusion: true
+# Offload the encoder prefix and output features when G2C views exceed this count.
+da3_g2c_offload_threshold: 128

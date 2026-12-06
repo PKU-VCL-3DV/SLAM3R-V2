@@ -1,0 +1,11 @@
+# Install PyTorch separately as described in the README.
+numpy==2.4.6
+Pillow==12.3.0
+PyYAML==6.0.3
+einops==0.8.2
+safetensors==0.6.2
+addict==2.4.0
+omegaconf==2.3.0
+trimesh==5.1.1
+tqdm==4.70.1
+opencv-python==5.0.0.93

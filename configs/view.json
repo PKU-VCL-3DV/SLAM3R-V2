@@ -1,0 +1,36 @@
+{
+  "_comment": {
+    "camera_mode": "\"global\": fixed view; \"chase\": follow the camera.",
+    "speed": "Playback multiplier: 1.0 normal, 2.0 double speed, 0.5 half speed.",
+    "point_size": "point_size: Global point diameter; chase_point_size: Chase point diameter, in pixels."
+  },
+  "camera_mode": "global",
+  "width": 1920,
+  "height": 1080,
+  "output_fps": 20,
+  "speed": 1.0,
+  "sample_grid": [
+    100,
+    100
+  ],
+  "point_size": 1.8,
+  "eye_direction": [
+    8,
+    -10,
+    -12
+  ],
+  "up": [
+    0,
+    -1,
+    0
+  ],
+  "initial_hold_seconds": 0.5,
+  "loop_before_seconds": 0.5,
+  "loop_after_seconds": 0.5,
+  "final_hold_seconds": 0.5,
+  "end_hold_seconds": 1.0,
+  "follow_fov": 65,
+  "follow_alpha": 0.22,
+  "crf": 20,
+  "chase_point_size": 3.4
+}

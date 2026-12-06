@@ -1,0 +1,6 @@
+# Rendering requires DejaVu Sans regular and bold fonts.
+# Ubuntu/Debian: sudo apt-get install fonts-dejavu-core
+# Without sudo, download the fonts and set font / bold_font in configs/view.json.
+moderngl==5.13.0
+glcontext==3.1.0
+imageio-ffmpeg==0.6.0

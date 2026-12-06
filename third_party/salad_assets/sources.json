@@ -1,0 +1,26 @@
+{
+  "salad_source": "https://github.com/serizba/salad",
+  "dinov2_source": "https://github.com/facebookresearch/dinov2",
+  "note": "从两条发布基线实际使用的本地 SALAD 资产提取；hubconf.py 仅保留 dinov2_vitb14 入口。",
+  "files_sha256": {
+    "facebookresearch_dinov2_main/dinov2/models/vision_transformer.py": "7799a260f2d7d0fe197331d08502fb8c542f9b7424723650f6a39b64fa2639ea",
+    "facebookresearch_dinov2_main/dinov2/models/__init__.py": "b93329ce676f3eb0c9a7790d1b3b2b114a0855ea8dc76e32e262d1a7dc6c55ae",
+    "facebookresearch_dinov2_main/dinov2/__init__.py": "0d2b87b7e71c7f7279ccc4b4f8b541d26071425284a0ea01a5a435fac4511cfe",
+    "facebookresearch_dinov2_main/dinov2/layers/__init__.py": "1b55deed39d5ab0b589bef421bbfe06f24a10cd590a0f8403234c9ee4e34109d",
+    "facebookresearch_dinov2_main/dinov2/layers/attention.py": "79c7be7a452b3aad96698ec38d5d5150b9f4d8ac084fa93324510dc9f624775d",
+    "facebookresearch_dinov2_main/dinov2/layers/block.py": "60c0ac7dfa4474be313fabfa5a23d82faf6f0cecd4e720a88be35de9788cb636",
+    "facebookresearch_dinov2_main/dinov2/layers/mlp.py": "255825c73b60a916dd00eb1e38aacbcdbf316e40d6a005efb46e245b7edb43aa",
+    "facebookresearch_dinov2_main/dinov2/layers/layer_scale.py": "dadd5aafe178f1bf72a205a02a6645c7e635cacbad585d4a7369c200c6e89135",
+    "facebookresearch_dinov2_main/dinov2/layers/drop_path.py": "b9f8236e86054b9d9a71275efcad2a9ecaa1f86b529d4b8d6109ddb5e806f67a",
+    "facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py": "e46d2948fb97e497cf991ff82ce30cb59b59fdf2e12a19568417113716b4f119",
+    "facebookresearch_dinov2_main/dinov2/layers/patch_embed.py": "40da6add3d811198ea3e17cb99cdd4e5cda59e369efbbe3d18d89308618cf142",
+    "facebookresearch_dinov2_main/dinov2/layers/dino_head.py": "9fdb1fa61c0609dc0876f711f9d0d828c33bf9fd972aab3d9c968d44e16b98d1",
+    "facebookresearch_dinov2_main/dinov2/hub/backbones.py": "871fca671b12a9ff02e810654baf509e97ccf461bf8196ce5ddeefff2fd87d3e",
+    "facebookresearch_dinov2_main/dinov2/hub/__init__.py": "2932e94a2d67be87b717c49468214c1127be7864aedf37f5891d26be7bc1437f",
+    "facebookresearch_dinov2_main/dinov2/hub/utils.py": "579613e3d7b82c2a387eddc215ad9f076b8740f9618229628395fe5755dbd131",
+    "facebookresearch_dinov2_main/hubconf.py": "92ba086d498a9a38969c3ed74dae27e3c553a69a0679dd84934415284a09f6fb",
+    "facebookresearch_dinov2_main/LICENSE": "600cc67cc4cb2f5ea317dcfc687ad1c74dc4bec8782bbe9db0afd83513b935b7",
+    "salad/models/aggregators/salad.py": "7c24560a1653a167aeea248f4566b445aa5a39dacc252f13adbac2f1a4f68726",
+    "salad/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  }
+}
