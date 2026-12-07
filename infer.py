@@ -15,6 +15,9 @@ DEFAULTS = dict(
     save_frames=False,
     save_replay=False,
     replay_fps=None,
+    compile="none",
+    salad_amp=False,
+    token_cache_gb=4.0,
 )
 
 DEFAULT_PIPELINE = Path(__file__).resolve().parent / "configs/pipeline.yaml"
@@ -101,6 +104,22 @@ def parse_args(argv=None):
         "--replay-fps",
         type=float, help="Replay FPS (default: video sampling rate, or 20 for images)",
     )
+    parser.add_argument(
+        "--compile",
+        choices=("none", "default", "reduce-overhead"),
+        help="Optional torch.compile mode for hot inference kernels (default: none)",
+    )
+    parser.add_argument(
+        "--salad-amp",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run SALAD retrieval in AMP BF16/FP16 (near-lossless speedup; default: false)",
+    )
+    parser.add_argument(
+        "--token-cache-gb",
+        type=float,
+        help="CPU RAM cap in GiB for caching non-keyframe tokens across loop refinement (default: 4.0; 0 disables)",
+    )
     overrides = vars(parser.parse_args(argv))
     with overrides["config"].open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
@@ -156,6 +175,8 @@ def parse_args(argv=None):
         parser.error("replay_fps must be finite and positive")
     if values["max_frames"] < 0 or values["max_points"] < 1:
         parser.error("max_frames must be nonnegative and max_points must be positive")
+    if not math.isfinite(values["token_cache_gb"]) or values["token_cache_gb"] < 0:
+        parser.error("token_cache_gb must be finite and nonnegative")
     if not (values["input"].is_dir() or values["input"].is_file()):
         parser.error("input must be an existing image directory or video file")
     if values["output"].exists():

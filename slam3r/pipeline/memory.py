@@ -1,12 +1,15 @@
+import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
 
 from slam3r.utils.frames import empty_conditions
 from slam3r.utils.geometry import (
+    batch_direct_overlap,
     camera_point_scale,
+    compute_overlap_meta,
     geometry_scale,
     mat_to_quat,
     query_overlap,
@@ -77,22 +80,37 @@ class Keyframe:
     token_gpu: torch.Tensor
     frame_gpu: dict
     points_world_gpu: torch.Tensor
+    _overlap_meta: dict | None = None
+    _anchor_mask_cache: dict = field(default_factory=dict)
 
 
 def make_keyframe(frame_id, image, token, frame, device):
-    points_world = world_points(frame)
-    token_gpu = token.to(device)
+    device = torch.device(device)
+    token_gpu = token if token.device == device else token.to(device)
+    token_cpu = token if token.device.type == "cpu" else token.cpu()
+    frame_gpu = {key: value.to(device) for key, value in frame.items()}
+    points_world_gpu = world_points(frame_gpu)
+    scale = camera_point_scale(frame_gpu)
+    meta = compute_overlap_meta(frame_gpu, points_world_gpu)
+    if device.type == "cuda":
+        # 4-byte expanded shape/device proxy avoids ~1.7 MB/keyframe dead VRAM; CPU image stays in `image`.
+        image_gpu = torch.empty((1,), device=device, dtype=image.dtype).expand(image.shape)
+        points_world = points_world_gpu
+    else:
+        image_gpu = image.to(device)
+        points_world = points_world_gpu
     return Keyframe(
         frame_id,
         image,
-        token,
+        token_cpu,
         frame,
-        camera_point_scale(frame),
+        scale,
         points_world,
-        image.to(device),
+        image_gpu,
         token_gpu,
-        {key: value.to(device) for key, value in frame.items()},
-        points_world.to(device),
+        frame_gpu,
+        points_world_gpu,
+        meta,
     )
 
 
@@ -109,7 +127,7 @@ def anchor_masks(frames, threshold):
         valid = frame["valid_mask"]
         confidence = frame["depth_conf"]
         mask = valid & (confidence >= threshold)
-        required = int(np.ceil(MIN_ANCHOR_VALID_RATIO * int(valid.sum())))
+        required = int(math.ceil(MIN_ANCHOR_VALID_RATIO * int(valid.sum())))
         if required and int(mask.sum()) < required:
             cutoff = torch.topk(confidence[valid], required).values[-1]
             mask = valid & (confidence >= cutoff)
@@ -117,8 +135,82 @@ def anchor_masks(frames, threshold):
     return masks
 
 
+def _entry_anchor_mask_gpu(entry, threshold):
+    cached = entry._anchor_mask_cache.get(threshold)
+    if cached is not None:
+        return cached
+    valid = entry.frame_gpu["valid_mask"]
+    confidence = entry.frame_gpu["depth_conf"]
+    mask = valid & (confidence >= threshold)
+    valid_count = (
+        entry._overlap_meta["valid_count"]
+        if entry._overlap_meta is not None
+        else int(valid.sum().item())
+    )
+    required = int(math.ceil(MIN_ANCHOR_VALID_RATIO * valid_count))
+    if required and int(mask.sum().item()) < required:
+        cutoff = torch.topk(confidence[valid], required).values[-1]
+        mask = valid & (confidence >= cutoff)
+    entry._anchor_mask_cache[threshold] = mask
+    return mask
+
+
 def build_anchor_views(entries, threshold, *, reference_index=0):
     """Return anchor inputs and inverse local gauge for a fixed or dynamic window."""
+    if (
+        entries
+        and isinstance(entries[0], Keyframe)
+        and entries[0].points_world_gpu.is_cuda
+    ):
+        device = entries[0].points_world_gpu.device
+        masks_gpu = [_entry_anchor_mask_gpu(entry, threshold) for entry in entries]
+        reference_cpu = entries[reference_index].frame["c2w"]
+        reference_gpu = entries[reference_index].frame_gpu["c2w"]
+        inv_ref_gpu = torch.linalg.inv(reference_gpu)
+        ref_t_gpu = reference_gpu[:3, 3]
+
+        # Exact orthogonal invariance: ||R_ref^T (P_world - t_ref)||_2 == ||P_world - t_ref||_2
+        dist_sums = []
+        counts = []
+        for entry, mask in zip(entries, masks_gpu):
+            dists = (entry.points_world_gpu - ref_t_gpu).norm(dim=-1)
+            dist_sums.append(torch.where(mask, dists, 0.0).sum(dtype=torch.float64))
+            counts.append(mask.sum())
+        total_dist = float(torch.stack(dist_sums).sum().item())
+        total_count = int(torch.stack(counts).sum().item())
+        scale = total_dist / total_count if total_count else 0.0
+        if not np.isfinite(scale) or scale <= 1e-08:
+            raise ValueError("No valid geometry is available for normalization")
+        inv_scale = 1.0 / scale
+
+        eye4 = torch.eye(4, device=device, dtype=reference_gpu.dtype)
+        views = []
+        for idx, (entry, mask) in enumerate(zip(entries, masks_gpu)):
+            if idx == reference_index:
+                w2c = eye4
+            else:
+                local_c2w = inv_ref_gpu @ entry.frame_gpu["c2w"]
+                local_c2w = local_c2w.clone()
+                local_c2w[:3, 3] *= inv_scale
+                w2c = torch.linalg.inv(local_c2w)
+            camera = torch.zeros(1, 12, device=device, dtype=reference_gpu.dtype)
+            camera[0, :3] = w2c[:3, 3]
+            camera[0, 3:7] = mat_to_quat(w2c[:3, :3])
+            anchor_focal = entry.frame_gpu["intrinsics"][[0, 1], [0, 1]]
+            camera[0, 7:9] = anchor_focal / entry.image.shape[-1]
+            camera[:, 9:] = 1.0
+            scaled_depth = entry.frame_gpu["depth"] * inv_scale
+            views.append(
+                dict(
+                    img=entry.image_gpu[None],
+                    camera_condition=camera,
+                    depth_condition=torch.where(mask, scaled_depth, 0.0)[None],
+                    depth_condition_valid=mask[None],
+                    img_tokens=entry.token_gpu[None],
+                )
+            )
+        return (views, reference_cpu, scale)
+
     frames = [entry.frame for entry in entries]
     masks = anchor_masks(frames, threshold)
     reference = frames[reference_index]["c2w"]
@@ -148,11 +240,12 @@ def build_anchor_views(entries, threshold, *, reference_index=0):
 
 
 def upload_anchor_views(views, entries, device):
-    """Keep anchor inputs on GPU; reuse the resident image and DINO token."""
+    """Keep anchor inputs on GPU; reuse the resident image proxy and DINO token."""
+    device = torch.device(device)
     uploaded = []
     for view, entry in zip(views, entries):
         item = {
-            key: value.to(device)
+            key: (value if value.device == device else value.to(device))
             for key, value in view.items()
             if key not in ("img", "img_tokens")
         }
@@ -163,12 +256,16 @@ def upload_anchor_views(views, entries, device):
 
 
 def direct_overlap_candidates(keyframes, reference, device, depth_relative, minimum):
-    overlaps = {
-        index: query_overlap(item, reference, device, depth_relative)
-        for index, item in keyframes.items()
-    }
-    eligible = [index for index in keyframes if overlaps[index]["overlap"] >= minimum]
+    eligible, _ = batch_direct_overlap(
+        keyframes, reference, device, depth_relative, minimum
+    )
     return eligible
+
+
+def direct_overlap_candidates_with_scores(
+    keyframes, reference, device, depth_relative, minimum
+):
+    return batch_direct_overlap(keyframes, reference, device, depth_relative, minimum)
 
 
 def select_direct_anchor(scores, eligible, num_anchors, frame_id, all_keyframe_ids):
@@ -187,13 +284,16 @@ def add_keyframe(keyframes, frame_id, image, token, frame, device):
 
 
 def update_keyframe_geometry(keyframes, frames, frame_id, frame, device):
+    device = torch.device(device)
     item = keyframes[frame_id]
     previous = item.frame
     item.frame = frame
-    item.scale = camera_point_scale(frame)
-    item.points_world = world_points(frame)
     item.frame_gpu = {key: value.to(device) for key, value in frame.items()}
-    item.points_world_gpu = item.points_world.to(device)
+    item.points_world_gpu = world_points(item.frame_gpu)
+    item.points_world = item.points_world_gpu
+    item.scale = camera_point_scale(item.frame_gpu)
+    item._overlap_meta = compute_overlap_meta(item.frame_gpu, item.points_world_gpu)
+    item._anchor_mask_cache.clear()
     frames[frame_id] = frame
     old_focal = previous["intrinsics"][[0, 1], [0, 1]].double()
     new_focal = frame["intrinsics"][[0, 1], [0, 1]].double()

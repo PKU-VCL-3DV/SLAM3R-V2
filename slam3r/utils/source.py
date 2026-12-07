@@ -1,4 +1,9 @@
+import collections
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
+import queue
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,7 +13,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .image import image_from_cache, preprocess_image, select_resolution
+from .image import image_from_cache, preprocess_pil, select_resolution
 
 
 @dataclass(frozen=True)
@@ -116,7 +121,15 @@ def open_source(path, pattern="*.png", fps=None, video_fps=20.0):
 
 
 class FrameReader:
-    def __init__(self, source, resolutions, max_frames=0):
+    def __init__(
+        self,
+        source,
+        resolutions,
+        max_frames=0,
+        *,
+        prefetch=0,
+        salad_resolution=None,
+    ):
         self.source = source
         self.iterator = iter(source)
         self.resolutions = resolutions
@@ -124,14 +137,160 @@ class FrameReader:
         self.max_frames = max_frames
         self.fps = source.fps if source.fps is not None else 20.0
         self.cache = {}
+        self.salad_cache = {}
         self.names = []
         self.timestamps = []
         self.done = False
+        self._prefetch_size = int(prefetch)
+        self._salad_resolution = (
+            int(salad_resolution) if salad_resolution is not None else None
+        )
+        self._queue = None
+        self._stop_event = None
+        self._worker = None
+
+    def _preprocess_pil_pair(self, pil_rgb, resolution):
+        cropped = preprocess_pil(pil_rgb, resolution)
+        uint8_chw = (
+            torch.from_numpy(np.asarray(cropped).copy())
+            .permute(2, 0, 1)
+            .contiguous()
+        )
+        salad_chw = None
+        if self._salad_resolution is not None:
+            resized = cropped.resize(
+                (self._salad_resolution, self._salad_resolution),
+                Image.Resampling.BILINEAR,
+            )
+            salad_chw = (
+                torch.from_numpy(np.asarray(resized).copy())
+                .permute(2, 0, 1)
+                .contiguous()
+            )
+        return uint8_chw, salad_chw
+
+    def _preprocess_one(self, frame, resolution):
+        return self._preprocess_pil_pair(Image.fromarray(frame.rgb), resolution)
+
+    def _load_and_preprocess_path(self, index, path, fps, resolution):
+        with Image.open(path) as image:
+            rgb_img = image.convert("RGB")
+            uint8_chw, salad_chw = self._preprocess_pil_pair(rgb_img, resolution)
+        return (path.name, index / fps, resolution, uint8_chw, salad_chw)
+
+    def _start_prefetch(self):
+        if self._prefetch_size <= 0 or self._worker is not None:
+            return
+        self._queue = queue.Queue(maxsize=self._prefetch_size)
+        self._stop_event = threading.Event()
+        self._worker = threading.Thread(
+            target=self._prefetch_loop, name="slam3r-frame-prefetch", daemon=True
+        )
+        self._worker.start()
+
+    def _put_item(self, item):
+        while not self._stop_event.is_set():
+            try:
+                self._queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _prefetch_loop(self):
+        produced = len(self.cache)
+        resolution = self.resolution
+        num_workers = max(2, min(6, (os.cpu_count() or 4)))
+        window = max(self._prefetch_size, num_workers * 2)
+        try:
+            if type(self.source) is ImageSource:
+                paths = self.source.paths
+                fps = self.source.fps
+                total = len(paths)
+                if self.max_frames:
+                    total = min(total, self.max_frames)
+                if produced >= total:
+                    self._put_item(("eof", None))
+                    return
+                if resolution is None:
+                    with Image.open(paths[produced]) as first_img:
+                        resolution = select_resolution(first_img.size, self.resolutions)
+                pending = collections.deque()
+                next_submit = produced
+                with ThreadPoolExecutor(max_workers=num_workers) as pool:
+                    while not self._stop_event.is_set():
+                        while next_submit < total and len(pending) < window:
+                            idx = next_submit
+                            pending.append(
+                                pool.submit(
+                                    self._load_and_preprocess_path,
+                                    idx,
+                                    paths[idx],
+                                    fps,
+                                    resolution,
+                                )
+                            )
+                            next_submit += 1
+                        if not pending:
+                            self._put_item(("eof", None))
+                            return
+                        payload = pending.popleft().result()
+                        produced += 1
+                        if not self._put_item(("frame", payload)):
+                            return
+                return
+
+            pending = collections.deque()
+            eof = False
+            with ThreadPoolExecutor(max_workers=min(4, num_workers)) as pool:
+                while not self._stop_event.is_set():
+                    while not eof and len(pending) < window:
+                        if self.max_frames and (produced + len(pending)) >= self.max_frames:
+                            eof = True
+                            break
+                        try:
+                            frame = next(self.iterator)
+                        except StopIteration:
+                            eof = True
+                            break
+                        if resolution is None:
+                            resolution = select_resolution(
+                                frame.rgb.shape[1::-1], self.resolutions
+                            )
+                        res = resolution
+                        fut = pool.submit(self._preprocess_one, frame, res)
+                        pending.append((frame.name, frame.timestamp, res, fut))
+                    if not pending:
+                        self._put_item(("eof", None))
+                        return
+                    name, timestamp, res, fut = pending.popleft()
+                    uint8_chw, salad_chw = fut.result()
+                    produced += 1
+                    if not self._put_item(
+                        ("frame", (name, timestamp, res, uint8_chw, salad_chw))
+                    ):
+                        return
+        except BaseException as exc:
+            self._put_item(("error", exc))
+
+    def _stop_prefetch(self):
+        if self._worker is not None:
+            self._stop_event.set()
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            self._worker.join(timeout=5.0)
+            self._worker = None
+            self._queue = None
+            self._stop_event = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self._stop_prefetch()
         self.source.close()
 
     @property
@@ -144,31 +303,60 @@ class FrameReader:
         return count
 
     def has_frame(self, index):
+        if index < len(self.cache):
+            return True
+        if self._prefetch_size > 0 and self._worker is None and not self.done:
+            self._start_prefetch()
         while index >= len(self.cache):
-            if self.done or self.max_frames and len(self.cache) >= self.max_frames:
+            if self.done or (self.max_frames and len(self.cache) >= self.max_frames):
                 self.done = True
                 return False
-            try:
-                frame = next(self.iterator)
-            except StopIteration:
-                self.done = True
-                return False
-            if self.resolution is None:
-                self.resolution = select_resolution(
-                    frame.rgb.shape[1::-1], self.resolutions
+            if self._worker is not None:
+                kind, payload = self._queue.get()
+                if kind == "eof":
+                    self.done = True
+                    return False
+                if kind == "error":
+                    self.done = True
+                    raise payload
+                name, timestamp, resolution, uint8_chw, salad_chw = payload
+                if self.resolution is None:
+                    self.resolution = resolution
+                frame_id = len(self.cache)
+                self.cache[frame_id] = uint8_chw
+                if salad_chw is not None:
+                    self.salad_cache[frame_id] = salad_chw
+                self.names.append(name)
+                self.timestamps.append(
+                    timestamp if timestamp is not None else frame_id / self.fps
                 )
-            image = preprocess_image(Image.fromarray(frame.rgb), self.resolution)
-            frame_id = len(self.cache)
-            self.cache[frame_id] = (
-                ((image + 1.0) * 127.5).round().to(torch.uint8).contiguous()
-            )
-            self.names.append(frame.name)
-            self.timestamps.append(
-                frame.timestamp if frame.timestamp is not None else frame_id / self.fps
-            )
+            else:
+                try:
+                    frame = next(self.iterator)
+                except StopIteration:
+                    self.done = True
+                    return False
+                if self.resolution is None:
+                    self.resolution = select_resolution(
+                        frame.rgb.shape[1::-1], self.resolutions
+                    )
+                uint8_chw, salad_chw = self._preprocess_one(frame, self.resolution)
+                frame_id = len(self.cache)
+                self.cache[frame_id] = uint8_chw
+                if salad_chw is not None:
+                    self.salad_cache[frame_id] = salad_chw
+                self.names.append(frame.name)
+                self.timestamps.append(
+                    frame.timestamp if frame.timestamp is not None else frame_id / self.fps
+                )
         return True
 
     def image(self, index):
         if not self.has_frame(index):
             raise IndexError(index)
         return image_from_cache(self.cache, index)
+
+    def image_uint8(self, index):
+        if not self.has_frame(index):
+            raise IndexError(index)
+        return self.cache[index]

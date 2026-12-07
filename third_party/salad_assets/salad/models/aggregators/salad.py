@@ -24,8 +24,8 @@ def log_otp_solver(log_a, log_b, M, num_iters: int = 20, reg: float = 1.0) -> to
     u, v = torch.zeros_like(log_a), torch.zeros_like(log_b)
 
     for _ in range(num_iters):
-        u = log_a - torch.logsumexp(M + v.unsqueeze(1), dim=2).squeeze()
-        v = log_b - torch.logsumexp(M + u.unsqueeze(2), dim=1).squeeze()
+        u = log_a - torch.logsumexp(M + v.unsqueeze(1), dim=2)
+        v = log_b - torch.logsumexp(M + u.unsqueeze(2), dim=1)
 
     return M + u.unsqueeze(2) + v.unsqueeze(1)
 
@@ -130,12 +130,11 @@ class SALAD(nn.Module):
         p = p[:, :-1, :]
 
 
-        p = p.unsqueeze(1).repeat(1, self.cluster_dim, 1, 1)
-        f = f.unsqueeze(2).repeat(1, 1, self.num_clusters, 1)
+        vlad = torch.bmm(f, p.transpose(1, 2))
 
         f = torch.cat([
             nn.functional.normalize(t, p=2, dim=-1),
-            nn.functional.normalize((f * p).sum(dim=-1), p=2, dim=1).flatten(1)
+            nn.functional.normalize(vlad, p=2, dim=1).flatten(1)
         ], dim=-1)
 
         return nn.functional.normalize(f, p=2, dim=-1)

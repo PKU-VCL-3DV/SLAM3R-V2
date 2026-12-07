@@ -1,6 +1,7 @@
 import time
 
 import torch
+from torch import nn
 
 from slam3r.models import inference_dtype
 from slam3r.pipeline.memory import (
@@ -10,8 +11,10 @@ from slam3r.pipeline.memory import (
 )
 from slam3r.utils.frames import (
     encode_tokens_batch,
+    encode_tokens_batch_uint8,
     prediction_frames,
     register_batch_cached,
+    register_loop_candidates_batch,
     register_one,
 )
 from slam3r.utils.geometry import (
@@ -52,9 +55,57 @@ def detect_loop(
         scores.update(score_fn(missing, frame_id, image))
     retrieval_seconds = time.perf_counter() - started
     ranked = sorted(eligible, key=lambda i: (scores[i]["rank_error"], i))
+    top_candidates = ranked[: args.loop_candidates]
+    if not top_candidates:
+        return (None, retrieval_seconds, 0.0)
+
     verify_seconds = 0.0
     accepted = None
-    for candidate_id in ranked[: args.loop_candidates]:
+    if isinstance(model, nn.Module):
+        started = time.perf_counter()
+        anchor_views_list = []
+        references_list = []
+        scales_list = []
+        for candidate_id in top_candidates:
+            views, reference, scale = build_anchor_views(
+                [keyframes[candidate_id]], args.anchor_conf_threshold
+            )
+            anchor_views_list.append(views)
+            references_list.append(reference)
+            scales_list.append(scale)
+        predicted_list = register_loop_candidates_batch(
+            model,
+            anchor_views_list,
+            image,
+            token,
+            references_list,
+            scales_list,
+            device,
+        )
+        for candidate_id, predicted in zip(top_candidates, predicted_list):
+            candidate_keyframe = keyframes[candidate_id]
+            overlap = loop_pair_overlap(
+                candidate_keyframe,
+                overlap_reference(predicted, device),
+                device,
+                args.loop_depth_relative,
+            )
+            residual = loop_pose_residual(
+                candidate_keyframe, predicted, keyframes[frame_id].frame
+            )
+            overlap_pass = overlap["overlap"] >= args.loop_overlap_min
+            rotation_pass = residual["rotation_deg"] <= args.loop_pose_rotation_max_deg
+            translation_pass = (
+                residual["translation_in_current_frame_scales"]
+                <= args.loop_pose_translation_max_scales
+            )
+            if overlap_pass and rotation_pass and translation_pass:
+                accepted = candidate_id
+                break
+        verify_seconds = time.perf_counter() - started
+        return (accepted, retrieval_seconds, verify_seconds)
+
+    for candidate_id in top_candidates:
         started = time.perf_counter()
         candidate_keyframe = keyframes[candidate_id]
         views, reference, scale = build_anchor_views(
@@ -110,10 +161,8 @@ def refine_loop_keyframes(
     inputs = upload_anchor_views(views, entries, device)
     references = torch.zeros(1, len(ids), dtype=torch.bool, device=device)
     references[:, reference_index] = True
-    torch.cuda.synchronize(device)
     with torch.autocast(device_type="cuda", dtype=inference_dtype(device)):
         output = model(inputs, mode="g2c", reference_mask=references)
-    torch.cuda.synchronize(device)
     predicted = prediction_frames(output)
     original_reference_depth = old_reference["depth"]
     predicted_reference_depth = predicted[reference_index]["depth"] * scale
@@ -142,6 +191,35 @@ def refine_loop_keyframes(
     )
 
 
+def _fetch_or_encode_tokens(model, ids, image_cache, device, token_cache=None):
+    """Reuse CPU-cached online tokens when available; batch-encode only missing frames."""
+    device = torch.device(device)
+    if token_cache:
+        missing_pos = [pos for pos, fid in enumerate(ids) if fid not in token_cache]
+        if not missing_pos:
+            return [
+                token_cache[fid].to(device, non_blocking=device.type == "cuda")
+                for fid in ids
+            ]
+        tokens = [None] * len(ids)
+        for pos, fid in enumerate(ids):
+            if fid in token_cache:
+                tokens[pos] = token_cache[fid].to(
+                    device, non_blocking=device.type == "cuda"
+                )
+        missing_u8 = [image_cache[ids[pos]] for pos in missing_pos]
+        encoded = encode_tokens_batch_uint8(model, missing_u8, device)
+        for pos, tok in zip(missing_pos, encoded):
+            tokens[pos] = tok
+        return tokens
+    if isinstance(model, nn.Module) and hasattr(model, "encode_uint8_batch"):
+        return encode_tokens_batch_uint8(
+            model, [image_cache[i] for i in ids], device
+        )
+    images = [image_from_cache(image_cache, i) for i in ids]
+    return encode_tokens_batch(model, images, device)
+
+
 def refine_nonkeyframes(
     model,
     keyframes,
@@ -152,9 +230,15 @@ def refine_nonkeyframes(
     device,
     query_filter=None,
     progress=None,
+    *,
+    token_cache=None,
 ):
     """Re-register each corrected interval using its two bordering keyframes."""
     updated, batches = ({}, 0)
+    fast_cached_queries = (
+        isinstance(model, nn.Module)
+        and getattr(model, "_tracking_finalized", False) is True
+    )
     for left_id, right_id in zip(keyframe_ids, keyframe_ids[1:]):
         query_ids = [
             i
@@ -168,12 +252,16 @@ def refine_nonkeyframes(
         anchor_cache = model.prepare_anchor(
             upload_anchor_views(views, entries, device), 0
         )
-        torch.cuda.synchronize(device)
         for offset in range(0, len(query_ids), batch_size):
             ids = query_ids[offset : offset + batch_size]
-            images = [image_from_cache(image_cache, i) for i in ids]
-            tokens = encode_tokens_batch(model, images, device)
-            torch.cuda.synchronize(device)
+            tokens = _fetch_or_encode_tokens(
+                model, ids, image_cache, device, token_cache=token_cache
+            )
+            images = (
+                [None] * len(ids)
+                if fast_cached_queries
+                else [image_from_cache(image_cache, i) for i in ids]
+            )
             output = register_batch_cached(
                 model, anchor_cache, images, tokens, reference, scale, device
             )
@@ -195,8 +283,14 @@ def repair_nonkeyframe_spikes(
     batch_size,
     spike_factor,
     device,
+    *,
+    token_cache=None,
 ):
     """Switch the interval suffix to its right keyframe on a motion spike."""
+    fast_cached_queries = (
+        isinstance(model, nn.Module)
+        and getattr(model, "_tracking_finalized", False) is True
+    )
 
     def pose(frame_id):
         return (updated[frame_id] if frame_id in updated else frames[frame_id])["c2w"][
@@ -229,8 +323,14 @@ def repair_nonkeyframe_spikes(
                     if ids[-1] < frame_id:
                         continue
                     ids = [i for i in ids if i >= frame_id]
-                    images = [image_from_cache(image_cache, i) for i in ids]
-                    tokens = encode_tokens_batch(model, images, device)
+                    tokens = _fetch_or_encode_tokens(
+                        model, ids, image_cache, device, token_cache=token_cache
+                    )
+                    images = (
+                        [None] * len(ids)
+                        if fast_cached_queries
+                        else [image_from_cache(image_cache, i) for i in ids]
+                    )
                     output = register_batch_cached(
                         model, anchor_kv, images, tokens, reference, scale, device
                     )
