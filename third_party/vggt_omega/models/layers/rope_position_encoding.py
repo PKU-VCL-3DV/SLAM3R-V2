@@ -58,11 +58,25 @@ class RopePositionEmbedding(nn.Module):
             torch.empty(D_head // 4, device=device, dtype=dtype),
             persistent=True,
         )
+        self._eval_cache = {}
         self._init_weights()
 
     def forward(self, *, H: int, W: int) -> tuple[Tensor, Tensor]:
         device = self.periods.device
         dtype = self.dtype
+        cache_key = None
+        if not self.training and not torch.is_grad_enabled():
+            cache_key = (
+                H,
+                W,
+                device,
+                dtype,
+                self.periods.data_ptr(),
+                None if self.periods.is_inference() else self.periods._version,
+            )
+            cached = self._eval_cache.get(cache_key)
+            if cached is not None:
+                return cached
         dd = {"device": device, "dtype": dtype}
 
         # Prepare coords in range [-1, +1]
@@ -109,7 +123,10 @@ class RopePositionEmbedding(nn.Module):
         cos = torch.cos(angles)  # [HW, D]
         sin = torch.sin(angles)  # [HW, D]
 
-        return (sin, cos)  # 2 * [HW, D]
+        result = (sin, cos)
+        if cache_key is not None:
+            self._eval_cache[cache_key] = result
+        return result  # 2 * [HW, D]
 
     def _init_weights(self):
         device = self.periods.device

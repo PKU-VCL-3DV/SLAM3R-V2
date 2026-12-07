@@ -217,6 +217,7 @@ class DinoVisionTransformer(nn.Module):
         ]
         self.blocks = nn.ModuleList(blocks_list)
         self.norm = norm_layer(embed_dim)
+        self._pos_embed_cache = {}
 
     def interpolate_pos_encoding(self, x, w, h):
         previous_dtype = x.dtype
@@ -224,6 +225,19 @@ class DinoVisionTransformer(nn.Module):
         N = self.pos_embed.shape[1] - 1
         if npatch == N and w == h:
             return self.pos_embed
+        cache_key = None
+        if not self.training and not torch.is_grad_enabled():
+            cache_key = (
+                w,
+                h,
+                previous_dtype,
+                x.device,
+                self.pos_embed.data_ptr(),
+                None if self.pos_embed.is_inference() else self.pos_embed._version,
+            )
+            cached = self._pos_embed_cache.get(cache_key)
+            if cached is not None:
+                return cached
         pos_embed = self.pos_embed.float()
         class_pos_embed = pos_embed[:, 0]
         patch_pos_embed = pos_embed[:, 1:]
@@ -252,7 +266,10 @@ class DinoVisionTransformer(nn.Module):
         )
         assert (w0, h0) == patch_pos_embed.shape[-2:]
         patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
-        return torch.cat((class_pos_embed.unsqueeze(0), patch_pos_embed), dim=1).to(previous_dtype)
+        result = torch.cat((class_pos_embed.unsqueeze(0), patch_pos_embed), dim=1).to(previous_dtype)
+        if cache_key is not None:
+            self._pos_embed_cache[cache_key] = result
+        return result
 
     def prepare_cls_token(self, B, S):
         cls_token = self.cls_token.expand(B, S, -1)

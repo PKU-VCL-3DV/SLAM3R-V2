@@ -68,6 +68,7 @@ class DenseHead(nn.Module):
             self.final_shuffle_factor**2,
         )
         _init_small_conf_prediction_head(self.proj_conf)
+        self._uv_pos_embed_cache = {}
 
     def forward(
         self,
@@ -110,10 +111,12 @@ class DenseHead(nn.Module):
         frames_start_idx: int | None = None,
         frames_end_idx: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if frames_start_idx is not None and frames_end_idx is not None:
-            images = images[:, frames_start_idx:frames_end_idx].contiguous()
-
-        batch_size, num_frames, _, height, width = images.shape
+        batch_size, total_frames, _, height, width = images.shape
+        num_frames = (
+            frames_end_idx - frames_start_idx
+            if frames_start_idx is not None and frames_end_idx is not None
+            else total_frames
+        )
         patch_h, patch_w = height // self.patch_size, width // self.patch_size
 
         multi_scale_features = []
@@ -160,10 +163,15 @@ class DenseHead(nn.Module):
     def _apply_pos_embed(self, x: torch.Tensor, width: int, height: int, ratio: float = 0.1) -> torch.Tensor:
         patch_w = x.shape[-1]
         patch_h = x.shape[-2]
-        pos_embed = create_uv_grid(patch_w, patch_h, aspect_ratio=width / height, dtype=x.dtype, device=x.device)
-        pos_embed = position_grid_to_embed(pos_embed, x.shape[1])
-        pos_embed = pos_embed * ratio
-        pos_embed = pos_embed.permute(2, 0, 1)[None].expand(x.shape[0], -1, -1, -1)
+        channels = x.shape[1]
+        cache_key = (patch_w, patch_h, channels, width, height, ratio, x.dtype, x.device)
+        pos_embed = self._uv_pos_embed_cache.get(cache_key)
+        if pos_embed is None:
+            pos_embed = create_uv_grid(patch_w, patch_h, aspect_ratio=width / height, dtype=x.dtype, device=x.device)
+            pos_embed = position_grid_to_embed(pos_embed, channels)
+            pos_embed = pos_embed * ratio
+            pos_embed = pos_embed.permute(2, 0, 1)[None].contiguous()
+            self._uv_pos_embed_cache[cache_key] = pos_embed
         return x + pos_embed
 
     def scratch_forward(self, features: list[torch.Tensor]) -> torch.Tensor:

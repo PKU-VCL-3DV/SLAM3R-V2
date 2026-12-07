@@ -232,12 +232,17 @@ class DinoVisionTransformer(nn.Module):
             t2_x, hw_tuple = self.prepare_tokens_with_masks(t_x, t_masks)
             x.append(t2_x)
             rope.append(hw_tuple)
-        for _, blk in enumerate(self.blocks):
-            if self.rope_embed is not None:
-                rope_sincos = [self.rope_embed(H=H, W=W) for H, W in rope]
-            else:
-                rope_sincos = [None for r in rope]
-            x = blk(x, rope_sincos)
+        if self.rope_embed is not None and not self.training:
+            rope_sincos = [self.rope_embed(H=H, W=W) for H, W in rope]
+            for blk in self.blocks:
+                x = blk(x, rope_sincos)
+        else:
+            for _, blk in enumerate(self.blocks):
+                if self.rope_embed is not None:
+                    rope_sincos = [self.rope_embed(H=H, W=W) for H, W in rope]
+                else:
+                    rope_sincos = [None for r in rope]
+                x = blk(x, rope_sincos)
         all_x = x
         output = []
         for idx, (x, masks) in enumerate(zip(all_x, masks_list)):
