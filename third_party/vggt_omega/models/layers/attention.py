@@ -27,9 +27,31 @@ class LinearKMaskedBias(nn.Linear):
         assert o % 3 == 0
         if self.bias is not None:
             self.register_buffer("bias_mask", torch.full_like(self.bias, fill_value=math.nan))
+        self._cached_bias_key = None
+        self._cached_masked_bias = None
+
+    def effective_bias(self, dtype=None) -> Tensor | None:
+        if self.bias is None:
+            return None
+        target_dtype = self.bias.dtype if dtype is None else dtype
+        if not self.training and not torch.is_grad_enabled():
+            key = (
+                self.bias.data_ptr(),
+                None if self.bias.is_inference() else self.bias._version,
+                self.bias_mask.data_ptr(),
+                None if self.bias_mask.is_inference() else self.bias_mask._version,
+                target_dtype,
+            )
+            if self._cached_bias_key == key and self._cached_masked_bias is not None:
+                return self._cached_masked_bias
+            masked = (self.bias * self.bias_mask.to(self.bias.dtype)).to(target_dtype)
+            self._cached_bias_key = key
+            self._cached_masked_bias = masked
+            return masked
+        return (self.bias * self.bias_mask.to(self.bias.dtype)).to(target_dtype)
 
     def forward(self, input: Tensor) -> Tensor:
-        masked_bias = self.bias * self.bias_mask.to(self.bias.dtype) if self.bias is not None else None
+        masked_bias = self.effective_bias()
         return F.linear(input, self.weight, masked_bias)
 
 

@@ -11,16 +11,28 @@ def select_resolution(image_size, resolutions):
     return tuple(resolution[::-1] if height > width else resolution)
 
 
-def preprocess_image(image, resolution):
-    """Resize with Lanczos, center-crop, and normalize RGB to [-1, 1]."""
+def preprocess_pil(image, resolution):
+    """Resize with Lanczos and center-crop, returning an RGB PIL image."""
     width, height = resolution
-    image = image.convert("RGB")
+    if image.mode != "RGB":
+        image = image.convert("RGB")
     scale = max(np.asarray(resolution) / np.asarray(image.size)) + 1e-8
     resized = np.floor(np.asarray(image.size) * scale).astype(int)
     image = image.resize(tuple(resized), resample=Image.Resampling.LANCZOS)
     left, top = np.round((np.asarray(image.size) - (width, height)) / 2).astype(int)
-    rgb = np.asarray(image.crop((left, top, left + width, top + height)))
-    return torch.from_numpy(rgb.copy()).permute(2, 0, 1).float() / 127.5 - 1
+    return image.crop((left, top, left + width, top + height))
+
+
+def preprocess_image_uint8(image, resolution):
+    """Resize with Lanczos and center-crop directly to uint8 CHW tensor (no float round-trip)."""
+    cropped = preprocess_pil(image, resolution)
+    rgb = np.asarray(cropped)
+    return torch.from_numpy(rgb.copy()).permute(2, 0, 1).contiguous()
+
+
+def preprocess_image(image, resolution):
+    """Resize with Lanczos, center-crop, and normalize RGB to [-1, 1]."""
+    return preprocess_image_uint8(image, resolution).float() / 127.5 - 1
 
 
 def image_from_cache(image_cache, frame_id):

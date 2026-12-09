@@ -3,6 +3,7 @@ import time
 from pathlib import Path
 
 import torch
+from torch import nn
 from tqdm import tqdm
 
 from slam3r.models import inference_dtype, load_model
@@ -20,7 +21,7 @@ from slam3r.pipeline.memory import (
     anchor_masks,
     batch_pose_keyframe_decisions,
     build_anchor_views,
-    direct_overlap_candidates,
+    direct_overlap_candidates_with_scores,
     keyframe_pose_motion,
     salad_anchor_similarity_ratio,
     select_direct_anchor,
@@ -28,7 +29,7 @@ from slam3r.pipeline.memory import (
 )
 from slam3r.retrieval import SaladRetriever
 from slam3r.utils.frames import (
-    encode_token,
+    encode_tokens_batch_uint8,
     predict_i2p,
     register_batch_cached,
     register_one_cached,
@@ -47,7 +48,13 @@ from slam3r.utils.source import FrameReader, open_source
 @torch.inference_mode()
 def run(args):
     source = open_source(args.input, args.pattern, args.replay_fps, args.video_fps)
-    with FrameReader(source, args.resolutions, args.max_frames) as reader:
+    with FrameReader(
+        source,
+        args.resolutions,
+        args.max_frames,
+        prefetch=16,
+        salad_resolution=args.salad_resolution,
+    ) as reader:
         return _run(args, reader)
 
 
@@ -127,7 +134,10 @@ class _Pipeline:
             (self.output / "frames").mkdir()
         self.model, model_meta = load_model(self.args, self.device)
         self.salad = SaladRetriever(
-            self.args.salad_checkpoint, self.args.salad_resolution, self.device
+            self.args.salad_checkpoint,
+            self.args.salad_resolution,
+            self.device,
+            use_amp=getattr(self.args, "salad_amp", False),
         )
         self.config = dict(
             vars(self.args),
@@ -150,6 +160,11 @@ class _Pipeline:
         self.start = time.perf_counter()
         self.frames, self.keyframes, self.image_cache = ({}, {}, self.reader.cache)
         self.retrieval_buffer = RetrievalBuffer(self.args.buffer_size)
+        self.nonkeyframe_tokens = {}
+        self._token_cache_bytes = 0
+        self._token_cache_limit = int(
+            max(0.0, float(getattr(self.args, "token_cache_gb", 4.0))) * (1024**3)
+        )
         self.timing = dict(
             init=0.0,
             retrieval=0.0,
@@ -177,14 +192,33 @@ class _Pipeline:
         self.focal_sum = torch.zeros(2, dtype=torch.float64)
         self.focal_count = 0
 
+    def _cache_nonkeyframe_token(self, frame_id, token):
+        if token is None or not isinstance(token, torch.Tensor):
+            return
+        cache = getattr(self, "nonkeyframe_tokens", None)
+        limit = getattr(self, "_token_cache_limit", 0)
+        if cache is None or limit <= 0 or frame_id in cache:
+            return
+        nbytes = token.numel() * token.element_size()
+        if self._token_cache_bytes + nbytes <= limit:
+            cache[frame_id] = token.detach().cpu().contiguous()
+            self._token_cache_bytes += nbytes
+
     def initialize_reconstruction(self):
         initial_reference_index = 0
         initial_reference = self.initial_ids[0]
         images = [self.reader.image(i) for i in self.initial_ids]
+        images_u8 = [self.image_cache[i] for i in self.initial_ids]
         started = time.perf_counter()
         initial, i2p_seconds = predict_i2p(
             self.model, images, self.device, reference_id=initial_reference_index
         )
+        if isinstance(self.model, nn.Module) and hasattr(
+            self.model, "finalize_for_tracking"
+        ):
+            self.model.finalize_for_tracking(
+                compile_mode=getattr(self.args, "compile", "none")
+            )
         local = transform_frames(
             initial, torch.linalg.inv(initial[initial_reference_index]["c2w"]), 1.0
         )
@@ -194,8 +228,10 @@ class _Pipeline:
         )
         normalized = transform_frames(local, torch.eye(4), 1.0 / init_scale)
         normalized[initial_reference_index]["c2w"] = torch.eye(4)
-        for frame_id, image, frame in zip(self.initial_ids, images, normalized):
-            token = encode_token(self.model, image, self.device)
+        tokens = encode_tokens_batch_uint8(self.model, images_u8, self.device)
+        for frame_id, image, token, frame in zip(
+            self.initial_ids, images, tokens, normalized
+        ):
             self.frames[frame_id] = frame
             self.record_focal(frame)
             if frame_id > 0:
@@ -208,8 +244,12 @@ class _Pipeline:
             else:
                 add = True
             if add:
+                if image is None and hasattr(self.reader, "image"):
+                    image = self.reader.image(frame_id)
                 add_keyframe(self.keyframes, frame_id, image, token, frame, self.device)
                 self.retrieval_buffer.add(frame_id)
+            else:
+                self._cache_nonkeyframe_token(frame_id, token)
         self.timing["init"] = time.perf_counter() - started
         if self.recorder is not None:
             for initial_id in self.initial_ids:
@@ -269,10 +309,48 @@ class _Pipeline:
             )
             self.report_correction("bootstrap", correction)
 
+    def _fast_tracking(self):
+        return (
+            isinstance(self.model, nn.Module)
+            and getattr(self.model, "_tracking_finalized", False) is True
+        )
+
+    def _preencode_salad_window(self, start_id):
+        if (
+            self.args.max_register_batch <= 1
+            or not hasattr(self.salad, "encode_batch")
+            or not hasattr(self.salad, "descriptors")
+            or start_id in self.salad.descriptors
+        ):
+            return
+        ids = []
+        for offset in range(self.args.max_register_batch):
+            fid = start_id + offset
+            if not self.reader.has_frame(fid):
+                break
+            if fid not in self.salad.descriptors:
+                ids.append(fid)
+        if not ids:
+            return
+        salad_cache = getattr(self.reader, "salad_cache", None)
+        chws = [
+            salad_cache.pop(fid, None) if salad_cache is not None else None
+            for fid in ids
+        ]
+        imgs = [
+            None if chw is not None else self.reader.image(fid)
+            for fid, chw in zip(ids, chws)
+        ]
+        self.salad.encode_batch(ids, images=imgs, salad_chws=chws)
+
     def select_anchors(self, frame_id, preloaded):
         if preloaded is None:
-            image = self.reader.image(frame_id)
-            token = encode_token(self.model, image, self.device)
+            if self._fast_tracking():
+                self.reader.has_frame(frame_id)
+                image = None
+            else:
+                image = self.reader.image(frame_id)
+            token = None
             preloaded_scores = None
         else:
             image, token, preloaded_scores = preloaded
@@ -282,6 +360,8 @@ class _Pipeline:
         started = time.perf_counter()
         direct_overlap_seconds = 0.0
         scores = {} if preloaded_scores is None else dict(preloaded_scores)
+        cached_query_geometry = None
+        cached_overlaps = {}
         if (
             self.cached_anchor_ids is not None
             and self.anchor_reuse_age < self.args.anchor_reuse_max_age
@@ -315,10 +395,12 @@ class _Pipeline:
             self.anchor_reuse_age += 1
         else:
             overlap_started = time.perf_counter()
-            query_geometry = overlap_reference(self.frames[frame_id - 1], self.device)
-            eligible_ids = direct_overlap_candidates(
+            cached_query_geometry = overlap_reference(
+                self.frames[frame_id - 1], self.device
+            )
+            eligible_ids, cached_overlaps = direct_overlap_candidates_with_scores(
                 self.retrieval_buffer.entries(self.keyframes),
-                query_geometry,
+                cached_query_geometry,
                 self.device,
                 self.args.group_query_depth_relative,
                 self.args.group_query_overlap_min,
@@ -354,15 +436,22 @@ class _Pipeline:
         reference_candidate_overlaps = None
         if not reference_held:
             overlap_started = time.perf_counter()
-            query_geometry = overlap_reference(self.frames[frame_id - 1], self.device)
+            query_geometry = (
+                cached_query_geometry
+                if cached_query_geometry is not None
+                else overlap_reference(self.frames[frame_id - 1], self.device)
+            )
             reference_candidate_overlaps = {}
             for index in anchor_ids:
-                reference_candidate_overlaps[index] = query_overlap(
-                    self.keyframes[index],
-                    query_geometry,
-                    self.device,
-                    self.args.group_query_depth_relative,
-                )["overlap"]
+                if index in cached_overlaps:
+                    reference_candidate_overlaps[index] = cached_overlaps[index]
+                else:
+                    reference_candidate_overlaps[index] = query_overlap(
+                        self.keyframes[index],
+                        query_geometry,
+                        self.device,
+                        self.args.group_query_depth_relative,
+                    )["overlap"]
             eligible = [
                 index
                 for index in anchor_ids
@@ -404,7 +493,6 @@ class _Pipeline:
             )
             anchor_views = upload_anchor_views(views, entries, self.device)
             anchor_kv = self.model.prepare_anchor(anchor_views, reference_index)
-            torch.cuda.synchronize(self.device)
             self.cached_anchor_conditions = (anchor_kv, reference, scale)
             self.cached_anchor_ids = anchor_key
             self.cached_reference_id = reference_id
@@ -414,22 +502,65 @@ class _Pipeline:
         preloaded = None
         latest_keyframe_id = max(self.keyframes)
         last_batch_id = batch[0]["frame_id"]
-        while len(batch) < self.args.max_register_batch and self.reader.has_frame(
-            last_batch_id + 1
-        ):
-            if self.anchor_reuse_age >= self.args.anchor_reuse_max_age:
+        max_more = min(
+            self.args.max_register_batch - len(batch),
+            self.args.anchor_reuse_max_age - self.anchor_reuse_age,
+        )
+        if max_more <= 0:
+            return None
+
+        lookahead_ids = []
+        for step in range(1, max_more + 1):
+            candidate_id = last_batch_id + step
+            if not self.reader.has_frame(candidate_id):
                 break
-            next_id = last_batch_id + 1
-            next_image = self.reader.image(next_id)
-            next_token = encode_token(self.model, next_image, self.device)
-            score_ids = [
-                i for i in self.previous_retrieved_ids if i != latest_keyframe_id
-            ]
-            started = time.perf_counter()
-            next_scores = self.score_candidates(
-                {i: self.keyframes[i] for i in score_ids}, next_id, next_image
+            lookahead_ids.append(candidate_id)
+        if not lookahead_ids:
+            return None
+
+        fast_tracking = self._fast_tracking()
+        lookahead_images = (
+            [None] * len(lookahead_ids)
+            if fast_tracking
+            else [self.reader.image(fid) for fid in lookahead_ids]
+        )
+        score_ids = [
+            i for i in self.previous_retrieved_ids if i != latest_keyframe_id
+        ]
+        started = time.perf_counter()
+        if score_ids:
+            salad_cache = getattr(self.reader, "salad_cache", None)
+            salad_chws = (
+                [salad_cache.pop(fid, None) for fid in lookahead_ids]
+                if salad_cache is not None
+                else None
             )
-            self.timing["retrieval"] += time.perf_counter() - started
+            descriptors = getattr(self.salad, "descriptors", ())
+            if fast_tracking:
+                score_images = [
+                    None
+                    if (
+                        fid in descriptors
+                        or (salad_chws is not None and salad_chws[idx] is not None)
+                    )
+                    else self.reader.image(fid)
+                    for idx, fid in enumerate(lookahead_ids)
+                ]
+            else:
+                score_images = lookahead_images
+            scores_list = self.salad.score_keyframes_batch(
+                {i: self.keyframes[i] for i in score_ids},
+                lookahead_ids,
+                score_images,
+                salad_chws=salad_chws,
+            )
+        else:
+            scores_list = [{} for _ in lookahead_ids]
+        self.timing["retrieval"] += time.perf_counter() - started
+
+        for next_id, next_image, next_scores in zip(
+            lookahead_ids, lookahead_images, scores_list
+        ):
             if score_ids:
                 ratio = salad_anchor_similarity_ratio(
                     self.salad_first_scores, next_scores, score_ids
@@ -437,22 +568,31 @@ class _Pipeline:
             else:
                 ratio = 1.0
             if ratio < self.args.salad_reuse_ratio:
-                preloaded = (next_image, next_token, next_scores)
+                preloaded = (next_image, None, next_scores)
                 break
             batch.append(
                 dict(
                     frame_id=next_id,
                     image=next_image,
-                    token=next_token,
+                    token=None,
                     scores=next_scores,
                     anchor_candidate_overlaps=None,
                 )
             )
             self.anchor_reuse_age += 1
-            last_batch_id = next_id
         return preloaded
 
+    def _ensure_batch_tokens(self, batch):
+        missing = [row for row in batch if row["token"] is None]
+        if not missing:
+            return
+        images_u8 = [self.image_cache[row["frame_id"]] for row in missing]
+        tokens = encode_tokens_batch_uint8(self.model, images_u8, self.device)
+        for row, tok in zip(missing, tokens):
+            row["token"] = tok
+
     def register_batch(self, batch, anchor_ids):
+        self._ensure_batch_tokens(batch)
         anchor_kv, reference, scale = self.cached_anchor_conditions
         reference_id = self.cached_reference_id
         image, token = (batch[0]["image"], batch[0]["token"])
@@ -559,15 +699,20 @@ class _Pipeline:
             self.args.keyframe_add_relative_translation_threshold,
             self.args.keyframe_add_rotation_threshold_deg,
         )
+        salad_cache = getattr(self.reader, "salad_cache", None)
         last_committed_id = None
         for batch_index, (row, frame) in enumerate(zip(batch, batch_frames)):
             frame_id, image, token = (row["frame_id"], row["image"], row["token"])
+            if salad_cache is not None:
+                salad_cache.pop(frame_id, None)
             scores = row["scores"]
             self.frames[frame_id] = frame
             self.record_focal(frame)
             add = pose_decisions[batch_index]
             evicted_id = None
             if add:
+                if image is None and hasattr(self.reader, "image"):
+                    image = self.reader.image(frame_id)
                 add_keyframe(self.keyframes, frame_id, image, token, frame, self.device)
                 evicted_id = self.retrieval_buffer.add(frame_id)
                 batch_added_ids.append(frame_id)
@@ -582,23 +727,23 @@ class _Pipeline:
                         keyframe_ids[0],
                         "bootstrap",
                     )
-                accepted_id, retrieval_seconds, verify_seconds = detect_loop(
-                    self.model, self.keyframes, self.retrieval_buffer.ids, frame_id,
-                    image, token, scores, self.args, self.device,
-                    score_fn=self.score_candidates,
-                )
-                self.timing["loop_retrieval"] += retrieval_seconds
-                self.timing["loop_verify"] += verify_seconds
                 cooled = not loop_correction_ready(
                     len(self.keyframes),
                     self.last_loop_correction_keyframe_count,
                     self.args.loop_cooldown_keyframe,
                 )
-                scheduled = (
-                    accepted_id is not None and (not cooled) and (pending_loop is None)
-                )
-                if scheduled:
-                    pending_loop = (accepted_id, frame_id, accepted_id, "loop")
+                if (not cooled) and (pending_loop is None):
+                    accepted_id, retrieval_seconds, verify_seconds = detect_loop(
+                        self.model, self.keyframes, self.retrieval_buffer.ids, frame_id,
+                        image, token, scores, self.args, self.device,
+                        score_fn=self.score_candidates,
+                    )
+                    self.timing["loop_retrieval"] += retrieval_seconds
+                    self.timing["loop_verify"] += verify_seconds
+                    if accepted_id is not None:
+                        pending_loop = (accepted_id, frame_id, accepted_id, "loop")
+            else:
+                self._cache_nonkeyframe_token(frame_id, token)
             if self.recorder is not None:
                 self.recorder.commit(
                     frame_id,
@@ -700,6 +845,7 @@ class _Pipeline:
             ) = (None, None, None)
             torch.cuda.empty_cache()
             started = time.perf_counter()
+            token_cache = getattr(self, "nonkeyframe_tokens", None)
             with tqdm(
                 total=len(dirty), desc="Refining non-keyframes", unit="frame",
                 dynamic_ncols=True, disable=not dirty,
@@ -714,6 +860,7 @@ class _Pipeline:
                     self.device,
                     query_filter=dirty,
                     progress=progress,
+                    token_cache=token_cache,
                 )
             repair_nonkeyframe_spikes(
                 self.model,
@@ -726,7 +873,10 @@ class _Pipeline:
                 self.args.nonkeyframe_batch_size,
                 self.args.nonkeyframe_spike_factor,
                 self.device,
+                token_cache=token_cache,
             )
+            if token_cache is not None:
+                token_cache.clear()
             if set(updated) != dirty:
                 raise RuntimeError(
                     "Deferred loop refill did not cover every affected non-memory frame"
@@ -790,7 +940,18 @@ class _Pipeline:
         print(f"Details: {self.output / 'summary.json'}", flush=True)
 
     def score_candidates(self, candidates, query_id, query_image):
-        return self.salad.score_keyframe(candidates, query_id, query_image)
+        self._preencode_salad_window(query_id)
+        salad_cache = getattr(self.reader, "salad_cache", None)
+        salad_chw = salad_cache.pop(query_id, None) if salad_cache is not None else None
+        if (
+            query_image is None
+            and salad_chw is None
+            and query_id not in getattr(self.salad, "descriptors", ())
+        ):
+            query_image = self.reader.image(query_id)
+        return self.salad.score_keyframe(
+            candidates, query_id, query_image, salad_chw=salad_chw
+        )
 
     def report_progress(self, frame_id):
         elapsed = max(time.perf_counter() - self.start, 1e-6)

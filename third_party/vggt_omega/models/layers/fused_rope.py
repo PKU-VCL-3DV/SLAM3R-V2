@@ -13,10 +13,10 @@ def _rotate_pair(A, B, S0, C0, S1, C1, BACKWARD: tl.constexpr):
 
 @triton.jit
 def _rope_qk(Q, K, S, C, OQ, OK,
-             H: tl.constexpr, N: tl.constexpr, D: tl.constexpr, PREFIX: tl.constexpr,
-             QS0: tl.constexpr, QS1: tl.constexpr, QS2: tl.constexpr,
-             KS0: tl.constexpr, KS1: tl.constexpr, KS2: tl.constexpr,
-             PAIRS: tl.constexpr, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
+             H: tl.constexpr, N, D: tl.constexpr, PREFIX,
+             QS0, QS1, QS2,
+             KS0, KS1, KS2,
+             PAIRS, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = idx < PAIRS
     channel = idx % (D // 2)
@@ -80,10 +80,34 @@ class _RoPE(torch.autograd.Function):
         return dq, dk, None, None
 
 
+def _apply_rope_eager_fallback(q, k, sin, cos):
+    prefix = q.shape[2] - sin.shape[0]
+    if prefix > 0:
+        q_pre, q_pat = q[:, :, :prefix], q[:, :, prefix:]
+        k_pre, k_pat = k[:, :, :prefix], k[:, :, prefix:]
+    else:
+        q_pre = k_pre = None
+        q_pat, k_pat = q, k
+    s0, s1 = sin.chunk(2, dim=-1)
+    c0, c1 = cos.chunk(2, dim=-1)
+    s0, s1 = s0[None, None], s1[None, None]
+    c0, c1 = c0[None, None], c1[None, None]
+    qa, qb = q_pat.float().chunk(2, dim=-1)
+    ka, kb = k_pat.float().chunk(2, dim=-1)
+    q_rot = torch.cat((qa * c0 - qb * s0, qb * c1 + qa * s1), dim=-1).to(q.dtype)
+    k_rot = torch.cat((ka * c0 - kb * s0, kb * c1 + ka * s1), dim=-1).to(k.dtype)
+    if prefix > 0:
+        return torch.cat((q_pre, q_rot), dim=2), torch.cat((k_pre, k_rot), dim=2)
+    return q_rot, k_rot
+
+
 def apply_rope(q, k, rope):
     """Apply 2D RoPE to patch tokens in B,H,N,D layout with first-order gradients."""
     sin, cos = rope
     assert not sin.requires_grad and not cos.requires_grad
+    compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
+    if compiling or not q.is_cuda:
+        return _apply_rope_eager_fallback(q, k, sin, cos)
     if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad):
         return _RoPE.apply(q, k, sin, cos)
     return _launch(q, k, sin, cos)

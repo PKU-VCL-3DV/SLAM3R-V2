@@ -19,6 +19,110 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except ImportError:
+    triton = None
+    tl = None
+    _TRITON_AVAILABLE = False
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _da3_rope_2d_qk_kernel(
+        Q,
+        K,
+        COS,
+        SIN,
+        OQ,
+        OK,
+        H: tl.constexpr,
+        N: tl.constexpr,
+        D: tl.constexpr,
+        HALF: tl.constexpr,
+        QUARTER: tl.constexpr,
+        QS0,
+        QS1,
+        QS2,
+        KS0,
+        KS1,
+        KS2,
+        PAIRS,
+        BLOCK: tl.constexpr,
+    ):
+        idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        live = idx < PAIRS
+        p = idx % HALF
+        row = idx // HALF
+        token = row % N
+        head = (row // N) % H
+        batch = row // (N * H)
+
+        a_ch = tl.where(p < QUARTER, p, p + QUARTER)
+        b_ch = a_ch + QUARTER
+
+        ang_off = token * D + a_ch
+        c = tl.load(COS + ang_off, mask=live, other=1.0).to(tl.float32)
+        s = tl.load(SIN + ang_off, mask=live, other=0.0).to(tl.float32)
+
+        q_base = batch * QS0 + head * QS1 + token * QS2
+        k_base = batch * KS0 + head * KS1 + token * KS2
+
+        qa = tl.load(Q + q_base + a_ch, mask=live, other=0.0).to(tl.float32)
+        qb = tl.load(Q + q_base + b_ch, mask=live, other=0.0).to(tl.float32)
+        ka = tl.load(K + k_base + a_ch, mask=live, other=0.0).to(tl.float32)
+        kb = tl.load(K + k_base + b_ch, mask=live, other=0.0).to(tl.float32)
+
+        qa_out = qa * c - qb * s
+        qb_out = qb * c + qa * s
+        ka_out = ka * c - kb * s
+        kb_out = kb * c + ka * s
+
+        out_base = row * D
+        tl.store(OQ + out_base + a_ch, qa_out, mask=live)
+        tl.store(OQ + out_base + b_ch, qb_out, mask=live)
+        tl.store(OK + out_base + a_ch, ka_out, mask=live)
+        tl.store(OK + out_base + b_ch, kb_out, mask=live)
+
+
+def _apply_2d_rope_triton_qk(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    b, h, n, d = q.shape
+    oq = torch.empty((b, h, n, d), device=q.device, dtype=q.dtype)
+    ok = torch.empty((b, h, n, d), device=k.device, dtype=k.dtype)
+    half = d // 2
+    quarter = d // 4
+    pairs = b * h * n * half
+    _da3_rope_2d_qk_kernel[(triton.cdiv(pairs, 256),)](
+        q,
+        k,
+        cos,
+        sin,
+        oq,
+        ok,
+        h,
+        n,
+        d,
+        half,
+        quarter,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        pairs,
+        256,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return oq, ok
+
 
 class PositionGetter:
     """Generates and caches 2D spatial positions for patches in a grid.
@@ -83,6 +187,7 @@ class RotaryPositionEmbedding2D(nn.Module):
         self.base_frequency = frequency
         self.scaling_factor = scaling_factor
         self.frequency_cache: Dict[Tuple, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._sincos_2d_cache: Dict[Tuple, Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]] = {}
 
     def _compute_frequency_components(
         self, dim: int, seq_len: int, device: torch.device, dtype: torch.dtype
@@ -198,3 +303,105 @@ class RotaryPositionEmbedding2D(nn.Module):
 
         # Combine processed features
         return torch.cat((vertical_features, horizontal_features), dim=-1)
+
+    def get_cached_2d_sincos(
+        self,
+        grid_h: int,
+        grid_w: int,
+        head_dim: int,
+        patch_start_idx: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+        """Precompute and cache (cos, sin) tables of shape (N, head_dim) for local and global RoPE."""
+        key = (grid_h, grid_w, head_dim, patch_start_idx, device, dtype)
+        cached = self._sincos_2d_cache.get(key)
+        if cached is not None:
+            return cached
+
+        feature_dim = head_dim // 2
+        y_coords = torch.arange(grid_h, device=device)
+        x_coords = torch.arange(grid_w, device=device)
+        pos_grid = torch.cartesian_prod(y_coords, x_coords)  # (grid_h * grid_w, 2)
+        if patch_start_idx > 0:
+            pos_local = torch.cat(
+                (
+                    torch.zeros(patch_start_idx, 2, device=device, dtype=pos_grid.dtype),
+                    pos_grid + 1,
+                ),
+                dim=0,
+            )
+            pos_global = torch.cat(
+                (
+                    torch.zeros(patch_start_idx, 2, device=device, dtype=pos_grid.dtype),
+                    torch.ones(grid_h * grid_w, 2, device=device, dtype=pos_grid.dtype),
+                ),
+                dim=0,
+            )
+            max_local = max(grid_h, grid_w) + 1
+            max_global = 2
+        else:
+            pos_local = pos_grid
+            pos_global = torch.zeros_like(pos_grid)
+            max_local = max(grid_h, grid_w)
+            max_global = 1
+
+        cos_l, sin_l = self._compute_frequency_components(feature_dim, max_local, device, dtype)
+        local_cos = torch.cat(
+            (F.embedding(pos_local[:, 0], cos_l), F.embedding(pos_local[:, 1], cos_l)),
+            dim=-1,
+        ).contiguous()
+        local_sin = torch.cat(
+            (F.embedding(pos_local[:, 0], sin_l), F.embedding(pos_local[:, 1], sin_l)),
+            dim=-1,
+        ).contiguous()
+
+        cos_g, sin_g = self._compute_frequency_components(feature_dim, max_global, device, dtype)
+        global_cos = torch.cat(
+            (F.embedding(pos_global[:, 0], cos_g), F.embedding(pos_global[:, 1], cos_g)),
+            dim=-1,
+        ).contiguous()
+        global_sin = torch.cat(
+            (F.embedding(pos_global[:, 0], sin_g), F.embedding(pos_global[:, 1], sin_g)),
+            dim=-1,
+        ).contiguous()
+
+        result = ((local_cos, local_sin), (global_cos, global_sin))
+        self._sincos_2d_cache[key] = result
+        return result
+
+    def apply_cached(
+        self, tokens: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply precomputed (N, D) 2D RoPE cos/sin to (B, H, N, D) tokens without syncs."""
+        v, h = tokens.chunk(2, dim=-1)
+        cy, cx = cos.chunk(2, dim=-1)
+        sy, sx = sin.chunk(2, dim=-1)
+        v_out = v * cy[None, None] + self._rotate_features(v) * sy[None, None]
+        h_out = h * cx[None, None] + self._rotate_features(h) * sx[None, None]
+        return torch.cat((v_out, h_out), dim=-1)
+
+    def apply_cached_qk(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Apply precomputed (N, D) 2D RoPE cos/sin to q and k in one fused Triton launch on CUDA."""
+        compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
+        if (
+            _TRITON_AVAILABLE
+            and not compiling
+            and q.is_cuda
+            and k.is_cuda
+            and q.shape == k.shape
+            and q.dtype == k.dtype
+            and q.stride(-1) == 1
+            and k.stride(-1) == 1
+            and q.shape[-1] % 4 == 0
+            and cos.dtype == q.dtype
+            and sin.dtype == q.dtype
+        ):
+            return _apply_2d_rope_triton_qk(q, k, cos, sin)
+        return self.apply_cached(q, cos, sin), self.apply_cached(k, cos, sin)
