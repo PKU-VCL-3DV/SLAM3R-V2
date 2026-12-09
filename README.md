@@ -61,17 +61,12 @@ The renderer uses EGL.
 | [SLAM3R&#8209;V2&nbsp;(DA3)](https://huggingface.co/SLAM3R/SLAM3R-V2/blob/main/slam3r_v2_da3.pth) | [DA3&#8209;GIANT](https://huggingface.co/depth-anything/DA3-GIANT-1.1/blob/main/model.safetensors) | 504×504, 504×392, 504×336, 504×322, 504×280, 504×252 | Higher accuracy at slightly slower inference |
 | [SLAM3R&#8209;V2&nbsp;(Omega)](https://huggingface.co/SLAM3R/SLAM3R-V2/blob/main/slam3r_v2_omega.pth) | [VGGT&#8209;Omega](https://huggingface.co/facebook/VGGT-Omega/blob/main/vggt_omega_1b_416_reproduce.pt) | 416×416, 480×368, 512×336, 512×320, 512×288 | Faster inference at slightly lower accuracy |
 
-Download either model by running:
+Download model weights to the `checkpoints/` directory:
 
 ```bash
 mkdir -p checkpoints
 pip install -U huggingface_hub
-
-# DA3 Giant
-hf download SLAM3R/SLAM3R-V2 --include "slam3r_v2_da3.pth*" --local-dir checkpoints
-
-# VGGT-Omega
-hf download SLAM3R/SLAM3R-V2 --include "slam3r_v2_omega.pth*" --local-dir checkpoints
+hf download SLAM3R/SLAM3R-V2 --local-dir checkpoints
 ```
 
 Both variants also require [dino_salad.ckpt](https://github.com/serizba/salad/releases/download/v1.0.0/dino_salad.ckpt). Download it to the same `checkpoints/` directory:
